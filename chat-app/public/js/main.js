@@ -76,7 +76,9 @@ const app = createApp({
         },
         async checkLoginStatus() {
             try {
-                const response = await fetch('/api/user');
+                const response = await fetch('/api/user', {
+                    credentials: 'include'
+                });
                 if (response.ok) {
                     const data = await response.json();
                     if (data.success) {
@@ -84,7 +86,6 @@ const app = createApp({
                         this.userForm.nickname = data.user.nickname;
                         this.showRoomSelector = true;
                     } else {
-                        // 未登录，跳转到登录页面
                         window.location.href = '/auth.html';
                     }
                 } else {
@@ -99,7 +100,8 @@ const app = createApp({
         async handleLogout() {
             try {
                 const response = await fetch('/api/logout', {
-                    method: 'POST'
+                    method: 'POST',
+                    credentials: 'include'
                 });
 
                 if (response.ok) {
@@ -163,6 +165,7 @@ const app = createApp({
                     headers: {
                         'Content-Type': 'application/json'
                     },
+                    credentials: 'include',
                     body: JSON.stringify(updateData)
                 });
 
@@ -273,9 +276,7 @@ const app = createApp({
 
             // 连接Socket并传递用户信息
             this.socket = io({
-                auth: {
-                    token: localStorage.getItem('auth_token')
-                },
+                withCredentials: true,
                 reconnection: true,
                 reconnectionAttempts: 10,
                 reconnectionDelay: 1000,
@@ -495,6 +496,7 @@ const app = createApp({
             try {
                 const response = await fetch('/upload', {
                     method: 'POST',
+                    credentials: 'include',
                     body: formData
                 });
 
@@ -564,75 +566,112 @@ const app = createApp({
             const div = document.createElement('div');
             div.classList.add('message');
 
-            // 判断是否是当前用户发送的消息
             const isOwnMessage = message.username === this.user.nickname;
+            const bubbleClass = isOwnMessage ? 'own-bubble' : 'other-bubble';
 
-            // 添加自己消息或他人消息的类
             if (isOwnMessage) {
                 div.classList.add('own-message');
             } else {
                 div.classList.add('other-message');
             }
 
-            // Add specific class based on message type
             if (message.type === 'file') {
                 div.classList.add('file-message');
             } else if (message.type === 'emoji') {
                 div.classList.add('emoji-message');
             }
 
-            let messageContent = '';
+            const header = document.createElement('div');
+            header.className = 'message-header';
+
+            const username = document.createElement('span');
+            username.className = 'username';
+            username.textContent = `${message.username}:`;
+
+            const timestamp = document.createElement('span');
+            timestamp.className = 'timestamp';
+            timestamp.textContent = message.time;
+
+            header.appendChild(username);
+            header.appendChild(timestamp);
+            div.appendChild(header);
 
             if (message.type === 'emoji') {
-                messageContent = `
-                    <div class="message-header">
-                        <span class="username">${message.username}:</span>
-                        <span class="timestamp">${message.time}</span>
-                    </div>
-                    <div class="message-content emoji-content ${isOwnMessage ? 'own-bubble' : 'other-bubble'}">${message.text}</div>
-                `;
+                const content = document.createElement('div');
+                content.className = `message-content emoji-content ${bubbleClass}`;
+                content.textContent = message.text;
+                div.appendChild(content);
             } else if (message.type === 'file' && message.fileInfo) {
                 const fileInfo = message.fileInfo;
                 const fileSize = this.formatFileSize(fileInfo.size);
+                const content = document.createElement('div');
+                content.className = `message-content file-content ${bubbleClass}`;
 
-                // 使用数据URL而不是文件路径
-                const fileSource = fileInfo.dataUrl || fileInfo.path;
+                const fileText = document.createElement('span');
+                fileText.className = 'file-text';
+                fileText.textContent = message.text;
+                content.appendChild(fileText);
 
-                messageContent = `
-                    <div class="message-header">
-                        <span class="username">${message.username}:</span>
-                        <span class="timestamp">${message.time}</span>
-                    </div>
-                    <div class="message-content file-content ${isOwnMessage ? 'own-bubble' : 'other-bubble'}">
-                        <span class="file-text">${message.text}</span>
-                        <div class="file-info">
-                            <div class="file-link-container">
-                                📎 ${fileInfo.originalname}
-                                <span class="file-size">(${fileSize})</span>
-                                ${fileInfo.isTemporary ? '<span class="temp-file-notice">临时文件</span>' : ''}
-                            </div>
-                            ${this.isImage(fileInfo.mimetype) ?
-                        `<br><img src="${fileSource}" alt="${fileInfo.originalname}" class="file-preview">` :
-                        `<br><div class="file-placeholder">
-                                    <span class="file-icon">📄</span>
-                                    <span class="file-name">${fileInfo.originalname}</span>
-                                    <span class="file-type">${fileInfo.mimetype}</span>
-                                </div>`
-                    }
-                        </div>
-                    </div>
-                `;
+                const fileInfoContainer = document.createElement('div');
+                fileInfoContainer.className = 'file-info';
+
+                const fileLinkContainer = document.createElement('div');
+                fileLinkContainer.className = 'file-link-container';
+                fileLinkContainer.appendChild(document.createTextNode(`📎 ${fileInfo.originalname}`));
+
+                const fileSizeSpan = document.createElement('span');
+                fileSizeSpan.className = 'file-size';
+                fileSizeSpan.textContent = `(${fileSize})`;
+                fileLinkContainer.appendChild(fileSizeSpan);
+
+                if (fileInfo.isTemporary) {
+                    const tempNotice = document.createElement('span');
+                    tempNotice.className = 'temp-file-notice';
+                    tempNotice.textContent = '临时文件';
+                    fileLinkContainer.appendChild(tempNotice);
+                }
+
+                fileInfoContainer.appendChild(fileLinkContainer);
+
+                if (this.isImage(fileInfo.mimetype) && typeof fileInfo.dataUrl === 'string' && fileInfo.dataUrl.startsWith('data:image/')) {
+                    fileInfoContainer.appendChild(document.createElement('br'));
+                    const imagePreview = document.createElement('img');
+                    imagePreview.className = 'file-preview';
+                    imagePreview.src = fileInfo.dataUrl;
+                    imagePreview.alt = fileInfo.originalname;
+                    fileInfoContainer.appendChild(imagePreview);
+                } else {
+                    fileInfoContainer.appendChild(document.createElement('br'));
+                    const placeholder = document.createElement('div');
+                    placeholder.className = 'file-placeholder';
+
+                    const icon = document.createElement('span');
+                    icon.className = 'file-icon';
+                    icon.textContent = '📄';
+
+                    const fileName = document.createElement('span');
+                    fileName.className = 'file-name';
+                    fileName.textContent = fileInfo.originalname;
+
+                    const fileType = document.createElement('span');
+                    fileType.className = 'file-type';
+                    fileType.textContent = fileInfo.mimetype;
+
+                    placeholder.appendChild(icon);
+                    placeholder.appendChild(fileName);
+                    placeholder.appendChild(fileType);
+                    fileInfoContainer.appendChild(placeholder);
+                }
+
+                content.appendChild(fileInfoContainer);
+                div.appendChild(content);
             } else {
-                messageContent = `
-                    <div class="message-header">
-                        <span class="username">${message.username}:</span>
-                        <span class="timestamp">${message.time}</span>
-                    </div>
-                    <div class="message-content text-content ${isOwnMessage ? 'own-bubble' : 'other-bubble'}">${message.text}</div>
-                `;
+                const content = document.createElement('div');
+                content.className = `message-content text-content ${bubbleClass}`;
+                content.textContent = message.text;
+                div.appendChild(content);
             }
 
-            div.innerHTML = messageContent;
             this.chatMessages.appendChild(div);
         },
 

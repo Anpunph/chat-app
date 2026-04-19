@@ -13,35 +13,6 @@ class Database {
         this.inMemoryUsers = [];
         this.inMemoryMessages = [];
         this.inMemoryRooms = [];
-
-        // 添加一个默认用户方便测试
-        this.addDefaultUser();
-    }
-
-    // 添加默认用户
-    async addDefaultUser() {
-        try {
-            // 检查默认用户是否已存在
-            if (this.isVercel) {
-                if (!this.inMemoryUsers.find(u => u.nickname === 'demo')) {
-                    await this.registerUser('demo', 'demo123');
-                    console.log('已创建默认用户: demo/demo123');
-                }
-            } else {
-                const User = require('./models/User');
-                const existingUser = await User.findOne({ nickname: 'demo' });
-                if (!existingUser) {
-                    const user = new User({
-                        nickname: 'demo',
-                        password: 'demo123'
-                    });
-                    await user.save();
-                    console.log('已创建默认用户: demo/demo123');
-                }
-            }
-        } catch (error) {
-            console.error('创建默认用户失败:', error);
-        }
     }
 
     // 用户注册
