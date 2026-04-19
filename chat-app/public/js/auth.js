@@ -95,9 +95,7 @@ createApp({
         async checkLoginStatus() {
             try {
                 const response = await fetch('/api/user', {
-                    headers: {
-                        'Authorization': `Bearer ${localStorage.getItem('auth_token')}`
-                    }
+                    credentials: 'include'
                 });
 
                 console.log('检查登录状态响应:', response);
@@ -120,12 +118,9 @@ createApp({
         },
 
         async handleLogin() {
-            console.log('登录表单数据:', this.loginForm);
-
             if (!this.loginForm.nickname || !this.loginForm.password) {
                 console.log('登录验证失败:', {
-                    nickname: this.loginForm.nickname,
-                    password: this.loginForm.password
+                    nickname: this.loginForm.nickname
                 });
                 ElMessage({
                     message: '请填写昵称和密码',
@@ -148,11 +143,11 @@ createApp({
                     headers: {
                         'Content-Type': 'application/json'
                     },
+                    credentials: 'include',
                     body: JSON.stringify({
                         nickname: this.loginForm.nickname,
                         password: this.loginForm.password
-                    }),
-                    credentials: 'include' // 确保包含cookies
+                    })
                 });
 
                 const data = await response.json();
@@ -170,68 +165,17 @@ createApp({
                         loginButton.style.background = 'linear-gradient(135deg, #4CAF50 0%, #8BC34A 100%)';
                     }
 
-                    // 保存用户凭据到本地存储（用于会话恢复）
                     if (this.loginForm.remember) {
                         localStorage.setItem('chatapp_user', this.loginForm.nickname);
-                        localStorage.setItem('chatapp_password', this.loginForm.password);
-                        console.log('已保存用户凭据到本地存储');
                     } else {
-                        // 仅保存用户名，不保存密码
-                        localStorage.setItem('chatapp_user', this.loginForm.nickname);
-                        localStorage.removeItem('chatapp_password');
-                    }
-
-                    // 检查会话是否已设置
-                    try {
-                        const checkSession = await fetch('/api/user', {
-                            headers: {
-                                'Authorization': `Bearer ${localStorage.getItem('auth_token')}`
-                            }
-                        });
-                        const sessionData = await checkSession.json();
-                        console.log('会话检查结果:', sessionData);
-
-                        if (!sessionData.success) {
-                            console.warn('会话未正确设置，尝试手动设置会话...');
-                            // 尝试手动设置会话
-                            const manualSession = await fetch('/api/debug/set-session', {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json'
-                                },
-                                body: JSON.stringify({
-                                    nickname: this.loginForm.nickname,
-                                    password: this.loginForm.password
-                                }),
-                                credentials: 'include'
-                            });
-
-                            const manualSessionData = await manualSession.json();
-                            console.log('手动设置会话结果:', manualSessionData);
-
-                            if (!manualSessionData.success) {
-                                ElMessage({
-                                    message: '会话设置失败，请重试',
-                                    type: 'error'
-                                });
-                                return;
-                            }
-                        }
-                    } catch (sessionError) {
-                        console.warn('会话检查失败:', sessionError);
+                        localStorage.removeItem('chatapp_user');
                     }
 
                     // 延迟跳转，让用户看到成功消息
                     setTimeout(() => {
-                        // 添加页面过渡效果
                         document.body.classList.add('page-transition');
                         window.location.href = '/';
                     }, 800);
-
-                    // 登录成功时存储 token
-                    if (data.success) {
-                        localStorage.setItem('auth_token', data.token);
-                    }
                 } else {
                     ElMessage({
                         message: data.message || '登录失败',
@@ -262,15 +206,10 @@ createApp({
         },
 
         async handleRegister() {
-            // 调试信息
-            console.log('注册表单数据:', this.registerForm);
-
             // 表单验证
             if (!this.registerForm.nickname || !this.registerForm.password || !this.registerForm.confirmPassword) {
                 console.log('表单验证失败:', {
-                    nickname: this.registerForm.nickname,
-                    password: this.registerForm.password,
-                    confirmPassword: this.registerForm.confirmPassword
+                    nickname: this.registerForm.nickname
                 });
                 ElMessage({
                     message: '请填写所有字段',
@@ -317,6 +256,7 @@ createApp({
                     headers: {
                         'Content-Type': 'application/json'
                     },
+                    credentials: 'include',
                     body: JSON.stringify({
                         nickname: this.registerForm.nickname,
                         password: this.registerForm.password

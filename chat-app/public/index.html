@@ -1011,45 +1011,7 @@
 
                 console.log('会话检查响应:', response);
 
-                // 如果会话检查失败，尝试使用存储的用户信息手动设置会话
                 if (!response.ok) {
-                    console.log('会话检查失败，尝试手动恢复会话');
-
-                    // 检查本地存储中是否有用户信息
-                    const savedUser = localStorage.getItem('chatapp_user');
-                    const savedPassword = localStorage.getItem('chatapp_password');
-
-                    if (savedUser && savedPassword) {
-                        console.log('尝试使用本地存储的凭据重新建立会话');
-
-                        try {
-                            const manualSession = await fetch('/api/debug/set-session', {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json'
-                                },
-                                body: JSON.stringify({
-                                    nickname: savedUser,
-                                    password: savedPassword
-                                }),
-                                credentials: 'include'
-                            });
-
-                            if (manualSession.ok) {
-                                const sessionData = await manualSession.json();
-                                console.log('手动会话恢复结果:', sessionData);
-
-                                if (sessionData.success) {
-                                    console.log('会话已手动恢复');
-                                    return true;
-                                }
-                            }
-                        } catch (error) {
-                            console.error('手动恢复会话失败:', error);
-                        }
-                    }
-
-                    // 未登录，重定向到登录页面
                     console.log('用户未登录，正在重定向到登录页面...');
                     window.location.href = '/auth.html';
                     return false;

@@ -14,12 +14,131 @@ const fs = require('fs');
 const session = require('express-session');
 const connectDB = require('./config/database');
 const database = require('./database');
-const jwt = require('jsonwebtoken');
 
 // 环境变量配置
 const isVercel = process.env.VERCEL === '1';
-// 使用标准连接字符串而不是 SRV 格式
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://demouser:demopass123@cluster0.k8xcdx1.mongodb.net:27017/chatapp';
+const isProduction = process.env.NODE_ENV === 'production';
+const MONGODB_URI = process.env.MONGODB_URI;
+
+function requireEnv(name) {
+    const value = process.env[name];
+    if (!value) {
+        throw new Error(`${name} is required`);
+    }
+    return value;
+}
+
+const SESSION_SECRET = requireEnv('SESSION_SECRET');
+requireEnv('JWT_SECRET');
+const allowedOrigins = new Set(
+    (process.env.ALLOWED_ORIGINS || '')
+        .split(',')
+        .map(origin => origin.trim())
+        .filter(Boolean)
+);
+
+if (!allowedOrigins.size) {
+    throw new Error('ALLOWED_ORIGINS is required');
+}
+
+if (!isVercel && !MONGODB_URI) {
+    throw new Error('MONGODB_URI is required');
+}
+
+function isAllowedOrigin(origin) {
+    return Boolean(origin) && allowedOrigins.has(origin);
+}
+
+function getRequestOrigin(req) {
+    const origin = req.headers.origin;
+    if (origin) {
+        return origin;
+    }
+
+    const referer = req.headers.referer;
+    if (!referer) {
+        return null;
+    }
+
+    try {
+        return new URL(referer).origin;
+    } catch (error) {
+        return null;
+    }
+}
+
+function authMiddleware(req, res, next) {
+    if (!req.session || !req.session.user) {
+        return res.status(401).json({ success: false, message: '未登录' });
+    }
+
+    req.user = req.session.user;
+    next();
+}
+
+function csrfProtection(req, res, next) {
+    const requestOrigin = getRequestOrigin(req);
+    if (!requestOrigin || !isAllowedOrigin(requestOrigin)) {
+        return res.status(403).json({ success: false, message: '非法请求来源' });
+    }
+
+    next();
+}
+
+const authAttemptStore = new Map();
+const AUTH_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 5;
+
+function cleanupAuthAttempts(now) {
+    for (const [key, entry] of authAttemptStore.entries()) {
+        if (entry.expiresAt <= now) {
+            authAttemptStore.delete(key);
+        }
+    }
+}
+
+function createAuthRateLimiter(action) {
+    return (req, res, next) => {
+        const now = Date.now();
+        cleanupAuthAttempts(now);
+
+        const nickname = typeof req.body.nickname === 'string' ? req.body.nickname.trim().toLowerCase() : 'anonymous';
+        const key = `${action}:${req.ip}:${nickname}`;
+        const entry = authAttemptStore.get(key);
+
+        if (entry && entry.count >= AUTH_MAX_ATTEMPTS && entry.expiresAt > now) {
+            return res.status(429).json({ success: false, message: '尝试过于频繁，请稍后再试' });
+        }
+
+        req.authRateLimitKey = key;
+        next();
+    };
+}
+
+function recordAuthFailure(req) {
+    const now = Date.now();
+    const key = req.authRateLimitKey;
+    if (!key) {
+        return;
+    }
+
+    const entry = authAttemptStore.get(key);
+    if (entry && entry.expiresAt > now) {
+        entry.count += 1;
+        return;
+    }
+
+    authAttemptStore.set(key, {
+        count: 1,
+        expiresAt: now + AUTH_WINDOW_MS
+    });
+}
+
+function clearAuthFailure(req) {
+    if (req.authRateLimitKey) {
+        authAttemptStore.delete(req.authRateLimitKey);
+    }
+}
 
 // 在线用户管理
 const onlineUsers = new Map(); // 存储在线用户信息
@@ -34,8 +153,14 @@ const io = socketio(server, {
     pingTimeout: 60000,
     pingInterval: 25000,
     cors: {
-        origin: "*",
-        methods: ["GET", "POST"]
+        origin(origin, callback) {
+            if (isAllowedOrigin(origin)) {
+                return callback(null, true);
+            }
+            return callback(new Error('Origin not allowed by CORS'));
+        },
+        methods: ['GET', 'POST'],
+        credentials: true
     },
     transports: ['websocket', 'polling'],
     maxHttpBufferSize: 10e6,
@@ -43,31 +168,27 @@ const io = socketio(server, {
     allowEIO3: true
 });
 
-// 使用更简单的会话处理方式
 let sessionConfig = {
-    secret: process.env.SESSION_SECRET || 'chat-app-secret-key-' + Date.now(),
+    secret: SESSION_SECRET,
     name: 'sessionId',
     cookie: {
-        secure: false, // 在开发环境中不需要HTTPS
+        secure: isProduction,
         httpOnly: true,
-        maxAge: 24 * 60 * 60 * 1000, // 1天
+        maxAge: 24 * 60 * 60 * 1000,
         sameSite: 'lax'
     },
-    resave: true,
-    saveUninitialized: true
+    resave: false,
+    saveUninitialized: false
 };
 
-// 只有在非 Vercel 环境中使用 MongoDB 会话存储
 if (!isVercel) {
     try {
         const MongoDBStore = require('connect-mongodb-session')(session);
-        // 配置会话存储
         const store = new MongoDBStore({
             uri: MONGODB_URI,
             collection: 'sessions'
         });
 
-        // 捕获存储连接错误
         store.on('error', function (error) {
             console.error('会话存储错误:', error);
         });
@@ -78,13 +199,37 @@ if (!isVercel) {
     }
 }
 
-// Configure session middleware
 const sessionMiddleware = session(sessionConfig);
 
-// Use session middleware
+app.use((req, res, next) => {
+    const origin = req.headers.origin;
+
+    if (!origin) {
+        if (req.method === 'OPTIONS') {
+            return res.status(403).json({ success: false, message: 'Origin not allowed by CORS' });
+        }
+        return next();
+    }
+
+    if (!isAllowedOrigin(origin)) {
+        return res.status(403).json({ success: false, message: 'Origin not allowed by CORS' });
+    }
+
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+
+    if (req.method === 'OPTIONS') {
+        return res.sendStatus(204);
+    }
+
+    next();
+});
+
 app.use(sessionMiddleware);
 
-// 在app.use(sessionMiddleware)之后添加安全头设置
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-XSS-Protection', '1; mode=block');
@@ -92,11 +237,8 @@ app.use((req, res, next) => {
     next();
 });
 
-// Parse JSON bodies
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-
-// Set static folder
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Configure multer for file uploads (memory storage only)
@@ -121,7 +263,7 @@ const upload = multer({
 });
 
 // File upload route (memory only - no disk storage)
-app.post('/upload', (req, res) => {
+app.post('/upload', csrfProtection, authMiddleware, (req, res) => {
     upload.single('file')(req, res, (err) => {
         if (err) {
             // Handle multer errors
@@ -188,12 +330,8 @@ app.get('/api/rooms', (req, res) => {
 });
 
 // 创建房间
-app.post('/api/rooms', (req, res) => {
+app.post('/api/rooms', csrfProtection, authMiddleware, (req, res) => {
     try {
-        if (!req.session.user) {
-            return res.status(401).json({ success: false, message: '未登录' });
-        }
-
         const { name, description } = req.body;
 
         if (!name || name.trim().length === 0) {
@@ -223,7 +361,8 @@ app.post('/api/rooms', (req, res) => {
             id: roomId,
             name: name.trim(),
             description: description || '',
-            createdBy: req.session.user.nickname,
+            createdBy: req.user.nickname,
+            createdByUserId: req.user.id,
             createdAt: new Date(),
             users: []
         };
@@ -276,15 +415,14 @@ app.get('/api/rooms/:roomId', (req, res) => {
 });
 
 // 用户注册
-app.post('/api/register', async (req, res) => {
+app.post('/api/register', csrfProtection, createAuthRateLimiter('register'), async (req, res) => {
     try {
-        console.log('收到注册请求');
-        console.log('请求体:', req.body);
-        console.log('Content-Type:', req.headers['content-type']);
+        console.log('收到注册请求', {
+            nickname: req.body.nickname,
+            contentType: req.headers['content-type']
+        });
 
         const { nickname, password } = req.body;
-
-        console.log('解析后的数据:', { nickname, password });
 
         if (!nickname || !password) {
             console.log('验证失败: 缺少昵称或密码');
@@ -305,6 +443,12 @@ app.post('/api/register', async (req, res) => {
         const result = await database.registerUser(nickname, password);
         console.log('注册结果:', result);
 
+        if (result.success) {
+            clearAuthFailure(req);
+        } else {
+            recordAuthFailure(req);
+        }
+
         // 注册成功后不自动登录，让用户手动登录
         res.json(result);
     } catch (error) {
@@ -314,15 +458,14 @@ app.post('/api/register', async (req, res) => {
 });
 
 // 用户登录
-app.post('/api/login', async (req, res) => {
+app.post('/api/login', csrfProtection, createAuthRateLimiter('login'), async (req, res) => {
     try {
-        console.log('收到登录请求');
-        console.log('请求体:', req.body);
-        console.log('Content-Type:', req.headers['content-type']);
+        console.log('收到登录请求', {
+            nickname: req.body.nickname,
+            contentType: req.headers['content-type']
+        });
 
         const { nickname, password } = req.body;
-
-        console.log('解析后的数据:', { nickname, password });
 
         if (!nickname || !password) {
             console.log('验证失败: 缺少昵称或密码');
@@ -334,15 +477,19 @@ app.post('/api/login', async (req, res) => {
         console.log('验证结果:', result);
 
         if (result.success) {
-            // 创建 JWT token
-            const token = jwt.sign(
-                { id: result.user.id, nickname: result.user.nickname },
-                process.env.JWT_SECRET || 'your-secret-key',
-                { expiresIn: '24h' }
-            );
+            clearAuthFailure(req);
+            req.session.regenerate((sessionError) => {
+                if (sessionError) {
+                    console.error('会话创建失败:', sessionError);
+                    return res.status(500).json({ success: false, message: '服务器错误' });
+                }
 
-            res.json({ success: true, token, user: result.user });
+                req.session.user = result.user;
+                res.json({ success: true, user: result.user });
+            });
+            return;
         } else {
+            recordAuthFailure(req);
             res.json(result);
         }
     } catch (error) {
@@ -352,7 +499,7 @@ app.post('/api/login', async (req, res) => {
 });
 
 // 用户登出
-app.post('/api/logout', (req, res) => {
+app.post('/api/logout', csrfProtection, (req, res) => {
     if (req.session) {
         req.session.destroy((err) => {
             if (err) {
@@ -366,32 +513,14 @@ app.post('/api/logout', (req, res) => {
     }
 });
 
-// 验证中间件
-function authMiddleware(req, res, next) {
-    const token = req.headers.authorization?.split(' ')[1];
-    if (!token) return res.status(401).json({ success: false, message: '未登录' });
-
-    try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key');
-        req.user = decoded;
-        next();
-    } catch (err) {
-        return res.status(401).json({ success: false, message: '会话无效' });
-    }
-}
-
 // 使用中间件保护路由
 app.get('/api/user', authMiddleware, (req, res) => {
     res.json({ success: true, user: req.user });
 });
 
 // 更新用户信息
-app.post('/api/user/update', async (req, res) => {
+app.post('/api/user/update', csrfProtection, authMiddleware, async (req, res) => {
     try {
-        if (!req.session.user) {
-            return res.status(401).json({ success: false, message: '未登录' });
-        }
-
         const { nickname, oldPassword, newPassword } = req.body;
         const updates = {};
 
@@ -411,8 +540,7 @@ app.post('/api/user/update', async (req, res) => {
                 return res.status(400).json({ success: false, message: '新密码长度至少6个字符' });
             }
 
-            // 验证旧密码
-            const isOldPasswordValid = await database.verifyPassword(req.session.user.id, oldPassword);
+            const isOldPasswordValid = await database.verifyPassword(req.user.id, oldPassword);
             if (!isOldPasswordValid) {
                 return res.status(400).json({ success: false, message: '当前密码错误' });
             }
@@ -424,64 +552,15 @@ app.post('/api/user/update', async (req, res) => {
             return res.status(400).json({ success: false, message: '没有要更新的内容' });
         }
 
-        const result = await database.updateUser(req.session.user.id, updates);
+        const result = await database.updateUser(req.user.id, updates);
 
-        if (result.success) {
+        if (result.success && req.session) {
             req.session.user = result.user;
         }
 
         res.json(result);
     } catch (error) {
         console.error('更新用户信息错误:', error);
-        res.status(500).json({ success: false, message: '服务器错误' });
-    }
-});
-
-// 用于测试的手动设置会话
-app.post('/api/debug/set-session', async (req, res) => {
-    try {
-        const { nickname, password } = req.body;
-
-        if (!nickname || !password) {
-            return res.status(400).json({ success: false, message: '请提供昵称和密码' });
-        }
-
-        // 验证用户
-        const result = await database.loginUser(nickname, password);
-
-        if (result.success) {
-            // 强制设置会话
-            req.session.regenerate(function (err) {
-                if (err) {
-                    console.error('会话重新生成失败:', err);
-                    return res.status(500).json({ success: false, message: '设置会话失败' });
-                }
-
-                req.session.user = result.user;
-                console.log('DEBUG: 已手动设置会话用户:', req.session.user);
-                console.log('DEBUG: 会话ID:', req.session.id);
-
-                // 确保会话立即保存
-                req.session.save(function (err) {
-                    if (err) {
-                        console.error('会话保存失败:', err);
-                        return res.status(500).json({ success: false, message: '会话保存失败' });
-                    }
-                    console.log('DEBUG: 会话已保存:', req.session);
-                    res.json({
-                        success: true,
-                        message: '会话已设置',
-                        user: result.user,
-                        sessionID: req.session.id,
-                        cookie: req.session.cookie
-                    });
-                });
-            });
-        } else {
-            res.status(401).json({ success: false, message: '用户验证失败' });
-        }
-    } catch (error) {
-        console.error('设置会话错误:', error);
         res.status(500).json({ success: false, message: '服务器错误' });
     }
 });
@@ -541,71 +620,62 @@ function updateRoomUsers(roomId) {
 
 // Share session with Socket.IO
 io.use((socket, next) => {
-    sessionMiddleware(socket.request, socket.request.res || {}, next);
+    sessionMiddleware(socket.request, socket.request.res || {}, (sessionError) => {
+        if (sessionError) {
+            return next(sessionError);
+        }
+
+        if (!socket.request.session || !socket.request.session.user) {
+            return next(new Error('Authentication required'));
+        }
+
+        socket.user = socket.request.session.user;
+        return next();
+    });
 });
 
 // Run when client connects
 io.on('connection', socket => {
     console.log('New connection...');
     console.log('Socket ID:', socket.id);
-    console.log('Auth data:', socket.handshake.auth);
 
-    let user = null;
-
-    // 尝试从认证数据获取用户信息
-    if (socket.handshake.auth && socket.handshake.auth.user) {
-        user = socket.handshake.auth.user;
-        console.log('从认证数据获取用户:', user);
-    } else {
-        // 尝试从会话获取用户信息
-        const session = socket.request.session;
-        console.log('Session:', session);
-        user = session ? session.user : null;
-        console.log('User from session:', user);
-    }
+    const user = socket.user;
 
     // 监听用户加入事件
-    socket.on('userJoin', (userData) => {
-        console.log('收到用户加入事件:', userData);
-
-        // 如果用户还没有设置，才处理加入逻辑
-        if (!socket.username) {
-            user = userData;
-            socket.userId = user.id;
-            socket.username = user.nickname;
-
-            // 添加到在线用户列表
-            onlineUsers.set(socket.id, {
-                id: user.id,
-                nickname: user.nickname,
-                socketId: socket.id
-            });
-
-            console.log(`用户 ${user.nickname} 加入聊天室`);
-
-            // 添加到用户映射
-            userSockets.set(user.id, socket.id);
-
-            // 设置用户状态为在线
-            socket.broadcast.emit('userStatus', {
-                userId: user.id,
-                status: 'online'
-            });
-
-            // 广播更新的在线用户列表
-            broadcastOnlineUsers();
-
-            // 发送房间列表
-            const roomList = Array.from(rooms.values()).map(room => ({
-                id: room.id,
-                name: room.name,
-                description: room.description,
-                createdBy: room.createdBy,
-                createdAt: room.createdAt,
-                userCount: room.users ? room.users.length : 0
-            }));
-            socket.emit('roomList', roomList);
+    socket.on('userJoin', () => {
+        if (socket.username) {
+            return;
         }
+
+        socket.userId = user.id;
+        socket.username = user.nickname;
+
+        onlineUsers.set(socket.id, {
+            id: user.id,
+            nickname: user.nickname,
+            socketId: socket.id
+        });
+
+        console.log(`用户 ${user.nickname} 加入聊天室`);
+
+        userSockets.set(user.id, socket.id);
+
+        socket.broadcast.emit('userStatus', {
+            userId: user.id,
+            status: 'online'
+        });
+
+        broadcastOnlineUsers();
+
+        const roomList = Array.from(rooms.values()).map(room => ({
+            id: room.id,
+            name: room.name,
+            description: room.description,
+            createdBy: room.createdBy,
+            createdAt: room.createdAt,
+            userCount: room.users ? room.users.length : 0
+        }));
+        socket.emit('roomList', roomList);
     });
 
     if (user) {
@@ -687,6 +757,7 @@ io.on('connection', socket => {
                 name: name.trim(),
                 description: description || '',
                 createdBy: socket.username,
+                createdByUserId: socket.userId,
                 createdAt: new Date(),
                 users: []
             };
@@ -868,7 +939,7 @@ io.on('connection', socket => {
             })}`);
 
             // 检查是否是房间创建者
-            if (room.createdBy !== socket.username) {
+            if (room.createdByUserId !== socket.userId) {
                 console.log(`删除房间失败: 用户 ${socket.username} 不是房间 ${room.name} 的创建者`);
                 clearTimeout(safetyTimeout);
                 callback({ success: false, message: '只有房间创建者可以删除房间' });
